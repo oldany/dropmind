@@ -1,7 +1,7 @@
 const CACHE_PREFIX = "dropmind-shell-";
 const CACHE_NAME = "dropmind-shell-v3";
 
-const FILES_TO_CACHE = [
+const ESSENTIAL_ASSETS = [
   "/",
   "/index.html",
   "/css/dropmind.css",
@@ -10,7 +10,10 @@ const FILES_TO_CACHE = [
   "/js/core/selection-manager.js",
   "/js/interaction/long-press.js",
   "/js/ui/icons.js",
-  "/manifest.json",
+  "/manifest.json"
+];
+
+const OPTIONAL_ASSETS = [
   "/icon-192.png",
   "/icon-512.png",
   "/icon-maskable-512.png",
@@ -19,9 +22,26 @@ const FILES_TO_CACHE = [
 
 self.addEventListener("install", event => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then(cache => {
-      return cache.addAll(FILES_TO_CACHE);
-    })
+    (async () => {
+      const cache = await caches.open(CACHE_NAME);
+
+      for (const asset of ESSENTIAL_ASSETS) {
+        try {
+          await cache.add(asset);
+        } catch (err) {
+          console.error(`[SW install] Essential asset failed: ${asset}`, err);
+          throw err;
+        }
+      }
+
+      for (const asset of OPTIONAL_ASSETS) {
+        try {
+          await cache.add(asset);
+        } catch (err) {
+          console.error(`[SW install] Optional asset failed: ${asset}`, err);
+        }
+      }
+    })()
   );
   self.skipWaiting();
 });

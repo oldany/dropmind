@@ -8,6 +8,8 @@ services:
     volumes:
       - dropmind_db:/data/db
       - dropmind_attachments:/data/attachments
+      - dropmind_thumbs:/data/thumbs
+      - dropmind_previews:/data/previews
     ports:
       - "8000:8000"
     environment:
@@ -18,6 +20,8 @@ services:
     build:
       context: ./frontend
     container_name: dropmind-frontend
+    volumes:
+      - ./frontend/config.js:/usr/share/nginx/html/config.js:ro
     ports:
       - "8080:80"
     depends_on:
@@ -27,3 +31,5 @@ services:
 volumes:
   dropmind_db:
   dropmind_attachments:
+  dropmind_thumbs:
+  dropmind_previews:

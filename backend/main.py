@@ -19,6 +19,9 @@ import mimetypes
 from datetime import datetime
 from typing import Optional
 from pathlib import Path
+from urllib.parse import quote
+
+import upload_guard
 
 # ============================================================
 # THIRD PARTY IMPORTS
@@ -55,13 +58,34 @@ except ImportError:
 # CONFIGURATION
 # ============================================================
 
-DB_PATH = "/data/db/messages.db"
+DATA_DIR = (os.getenv("DROPMIND_DATA_DIR", "/data").rstrip("/") or "/data")
+DB_PATH = os.path.join(DATA_DIR, "db", "messages.db")
+ATTACHMENTS_DIR = os.path.join(DATA_DIR, "attachments")
+THUMBS_DIR = os.path.join(DATA_DIR, "thumbs")
+PREVIEWS_DIR = os.path.join(DATA_DIR, "previews")
 
-ATTACHMENTS_DIR = "/data/attachments"
+MAX_SHARE_BYTES = upload_guard.env_int("DROPMIND_MAX_SHARE_BYTES", 25 * 1024 * 1024, minimum=1)
+MAX_UPLOAD_BYTES = upload_guard.env_int("DROPMIND_MAX_UPLOAD_BYTES", 100 * 1024 * 1024, minimum=1)
+MAX_DIRECT_BYTES = upload_guard.env_int("DROPMIND_MAX_DIRECT_BYTES", 25 * 1024 * 1024, minimum=1)
+MIN_FREE_DISK_MB = upload_guard.env_int("DROPMIND_MIN_FREE_DISK_MB", 200, minimum=0)
+ENABLE_DOCS = str(os.getenv("DROPMIND_ENABLE_DOCS", "0")).strip().lower() in ("1", "true", "yes")
 
-THUMBS_DIR = "/data/thumbs"
+TRUSTED_PROXY_NETS = upload_guard.parse_trusted_proxies(
+    os.getenv("DROPMIND_TRUSTED_PROXIES", "")
+)
 
-PREVIEWS_DIR = "/data/previews"
+SHARE_RATE_LIMIT_MIN = upload_guard.RateLimiter(
+    upload_guard.env_int("DROPMIND_RATE_SHARE_PER_MIN", 10, minimum=1), 60
+)
+SHARE_RATE_LIMIT_HOUR = upload_guard.RateLimiter(
+    upload_guard.env_int("DROPMIND_RATE_SHARE_PER_HOUR", 60, minimum=1), 3600
+)
+UPLOAD_RATE_LIMIT_MIN = upload_guard.RateLimiter(
+    upload_guard.env_int("DROPMIND_RATE_UPLOAD_PER_MIN", 30, minimum=1), 60
+)
+SHARE_DAILY_QUOTA = upload_guard.DailyByteQuota(
+    upload_guard.env_int("DROPMIND_SHARE_DAILY_QUOTA_BYTES", 200 * 1024 * 1024, minimum=0)
+)
 
 def safe_path(base_dir: str, filename: str) -> str:
 
@@ -176,6 +200,72 @@ def verify_token(
     if token != API_TOKEN:
         raise HTTPException(status_code=403, detail="Invalid token")
 
+
+def _client_ip(request: Request) -> str:
+    peer = request.client.host if request.client and request.client.host else ""
+    return upload_guard.resolve_client_ip(
+        peer, request.headers.get("x-forwarded-for"), TRUSTED_PROXY_NETS
+    )
+
+
+def _enforce_rate(limiter, key: str):
+    allowed, retry_after = limiter.allow(key)
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many requests",
+            headers={"Retry-After": str(max(1, int(retry_after) + 1))},
+        )
+
+
+def _check_disk_space():
+    if not upload_guard.disk_free_ok(ATTACHMENTS_DIR, MIN_FREE_DISK_MB):
+        raise HTTPException(status_code=507, detail="Insufficient storage")
+
+
+def _file_response_headers(filename: str, inline_allowed: bool = True):
+    return {
+        "X-Content-Type-Options": "nosniff",
+        "Content-Disposition": upload_guard.content_disposition(
+            filename, inline_allowed=inline_allowed
+        ),
+    }
+
+
+def _image_response_headers():
+    return {"X-Content-Type-Options": "nosniff"}
+
+
+def _store_attachment_message(filename, original_name, clipboard_id, text=""):
+    """Insert attachment message row. Commit success is final: close errors are ignored."""
+    now = datetime.utcnow().isoformat()
+    conn = None
+    try:
+        conn = get_db()
+        cur = conn.execute(
+            """
+            INSERT INTO messages
+            (text, filename, original_filename, clipboard_id, created_at, updated_at, pinned)
+            VALUES (?, ?, ?, ?, ?, ?, 0)
+            """,
+            (text, filename, original_name, clipboard_id, now, now)
+        )
+        conn.commit()
+        msg_id = cur.lastrowid
+    except Exception:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        raise
+    try:
+        conn.close()
+    except Exception:
+        pass
+    return msg_id, now
+
+
 api_router = APIRouter(
     prefix="/api",
     dependencies=[Depends(verify_token)]
@@ -183,7 +273,10 @@ api_router = APIRouter(
 
 app = FastAPI(
     title="DropMind API",
-    version="2.0"
+    version="2.0",
+    docs_url="/docs" if ENABLE_DOCS else None,
+    redoc_url="/redoc" if ENABLE_DOCS else None,
+    openapi_url="/openapi.json" if ENABLE_DOCS else None,
 )
 
 # ============================================================
@@ -226,8 +319,8 @@ def get_db():
 # Initialize storage folders and database schema
 @app.on_event("startup")
 def startup():
-    os.makedirs("/data/db", exist_ok=True)
-    os.makedirs("/data/attachments", exist_ok=True)
+    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    os.makedirs(ATTACHMENTS_DIR, exist_ok=True)
     os.makedirs(THUMBS_DIR, exist_ok=True)
     os.makedirs(PREVIEWS_DIR, exist_ok=True)
 
@@ -281,6 +374,13 @@ def startup():
 
     if "title" not in columns:
         conn.execute("ALTER TABLE messages ADD COLUMN title TEXT")
+        columns = [
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(messages)")
+        ]
+
+    if "original_filename" not in columns:
+        conn.execute("ALTER TABLE messages ADD COLUMN original_filename TEXT")
 
     # Create clipboard main if not exist
     now = datetime.utcnow().isoformat()
@@ -464,20 +564,24 @@ def list_messages(
     for r in rows:
         message = dict(r)
 
-        # Extract original filename (remove UUID prefix if present)
+        # Original filename: prefer stored metadata, fallback to legacy split
         if message.get("filename"):
-            parts = message["filename"].split("_", 1)
-            if len(parts) == 2:
-                message["original_filename"] = parts[1]
+            stored_original = message.get("original_filename")
+            if stored_original:
+                message["original_filename"] = stored_original
             else:
-                message["original_filename"] = message["filename"]
+                parts = message["filename"].split("_", 1)
+                if len(parts) == 2:
+                    message["original_filename"] = parts[1]
+                else:
+                    message["original_filename"] = message["filename"]
         else:
             message["original_filename"] = None
 
         file_size = None
 
         if message.get("filename"):
-            file_path = f"/data/attachments/{message['filename']}"
+            file_path = os.path.join(ATTACHMENTS_DIR, message["filename"])
             if os.path.exists(file_path):
                 file_size = os.path.getsize(file_path)
 
@@ -590,7 +694,8 @@ def move_message(message_id: int, clipboard_id: int):
 # =========================
 
 @api_router.post("/messages/file", response_model=MessageOut)
-def create_message_file(
+async def create_message_file(
+    request: Request,
     file: UploadFile = File(...),
     text: Optional[str] = Form(None),
     clipboard_id: int = Form(...),
@@ -599,36 +704,40 @@ def create_message_file(
 
     text = text or ""
 
+    ip = _client_ip(request)
+    _enforce_rate(UPLOAD_RATE_LIMIT_MIN, ip)
+    _check_disk_space()
 
-    os.makedirs("/data/attachments", exist_ok=True)
-    conn = get_db()
-    now = datetime.utcnow().isoformat()
-
-    original_name = x_filename if x_filename else file.filename
-    original_name = os.path.basename(original_name)
-
-    unique_id = uuid.uuid4().hex
-    filename = f"{unique_id}_{original_name}"
-
-    save_path = f"/data/attachments/{filename}"
-
-    with open(save_path, "wb") as f:
-        f.write(file.file.read())
-
-    cur = conn.execute(
-        """
-        INSERT INTO messages
-        (text, filename, clipboard_id, created_at, updated_at, pinned)
-        VALUES (?, ?, ?, ?, ?, 0)
-        """,
-        (text, filename, clipboard_id, now, now)
+    original_name = upload_guard.sanitize_original_filename(
+        x_filename if x_filename else file.filename
     )
+    ext = upload_guard.normalize_ext(original_name)
 
-    conn.commit()
-    msg_id = cur.lastrowid
-    conn.close()
+    if upload_guard.is_ordinary_ext_denied(ext):
+        raise HTTPException(status_code=415, detail="File type not allowed")
 
-    file_size = os.path.getsize(save_path)
+    try:
+        tmp_path, size = await upload_guard.save_upload_stream(
+            file, ATTACHMENTS_DIR, MAX_UPLOAD_BYTES
+        )
+    except upload_guard.UploadError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail)
+
+    filename = f"{uuid.uuid4().hex}{ext}"
+
+    try:
+        save_path = upload_guard.finalize_upload(
+            tmp_path, ATTACHMENTS_DIR, filename, ext
+        )
+    except upload_guard.UploadError as exc:
+        upload_guard.safe_remove(tmp_path)
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail)
+
+    try:
+        msg_id, now = _store_attachment_message(filename, original_name, clipboard_id, text)
+    except Exception:
+        upload_guard.safe_remove(save_path)
+        raise HTTPException(status_code=500, detail="Failed to store attachment")
 
     return {
         "id": msg_id,
@@ -639,7 +748,7 @@ def create_message_file(
         "created_at": now,
         "updated_at": now,
         "pinned": 0,
-        "file_size": file_size
+        "file_size": size
     }
 
 # =======================================================
@@ -651,68 +760,66 @@ async def create_message_file_direct(
     clipboard_id: int,
     request: Request
 ):
-    os.makedirs("/data/attachments", exist_ok=True)
 
-    content = await request.body()
+    ip = _client_ip(request)
+    _enforce_rate(UPLOAD_RATE_LIMIT_MIN, ip)
+    _check_disk_space()
 
-    if not content:
-        raise HTTPException(status_code=400, detail="Empty file body")
-
-    now = datetime.utcnow().isoformat()
-
-    # Generic file name (binary)
-    content_type = request.headers.get("content-type", "")
-    content_disposition = request.headers.get("content-disposition", "")
-
-    # Try to read original filename from header custom
-    original_filename = request.headers.get("x-filename")
+    original_header = request.headers.get("x-filename")
     content_type = request.headers.get("content-type", "")
 
-    if original_filename:
-        safe_name = os.path.basename(original_filename)
-        base, ext = os.path.splitext(safe_name)
-
-        if not ext:
-            ext = mimetypes.guess_extension(content_type) or ""
-            if ext == ".jpe":
-                ext = ".jpg"
-
-        filename = f"{uuid.uuid4().hex}_{base}{ext}"
-
-    else:
-        ext = mimetypes.guess_extension(content_type) or ""
-        if ext == ".jpe":
-            ext = ".jpg"
-
-        filename = f"{uuid.uuid4().hex}{ext}"
-
-    save_path = f"/data/attachments/{filename}"
-
-    with open(save_path, "wb") as f:
-        f.write(content)
-
-    conn = get_db()
-
-    cur = conn.execute(
-        """
-        INSERT INTO messages
-        (text, filename, clipboard_id, created_at, updated_at, pinned)
-        VALUES (?, ?, ?, ?, ?, 0)
-        """,
-        ("", filename, clipboard_id, now, now)
+    original_name = (
+        upload_guard.sanitize_original_filename(original_header)
+        if original_header else None
     )
 
-    conn.commit()
-    msg_id = cur.lastrowid
-    conn.close()
+    ext = ""
+    if original_name:
+        ext = upload_guard.normalize_ext(original_name)
 
-    original_filename = original_filename if original_filename else filename
+    if not ext:
+        guessed = mimetypes.guess_extension(content_type) or ""
+        if guessed == ".jpe":
+            guessed = ".jpg"
+        ext = upload_guard.normalize_ext("x" + guessed) if guessed else ""
+
+    if upload_guard.is_ordinary_ext_denied(ext):
+        raise HTTPException(status_code=415, detail="File type not allowed")
+
+    try:
+        tmp_path, size = await upload_guard.save_request_stream(
+            request.stream(), ATTACHMENTS_DIR, MAX_DIRECT_BYTES
+        )
+    except upload_guard.UploadError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail)
+
+    if size == 0:
+        upload_guard.safe_remove(tmp_path)
+        raise HTTPException(status_code=400, detail="Empty file body")
+
+    filename = f"{uuid.uuid4().hex}{ext}"
+
+    try:
+        save_path = upload_guard.finalize_upload(
+            tmp_path, ATTACHMENTS_DIR, filename, ext
+        )
+    except upload_guard.UploadError as exc:
+        upload_guard.safe_remove(tmp_path)
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail)
+
+    stored_original = original_name if original_name else filename
+
+    try:
+        msg_id, now = _store_attachment_message(filename, stored_original, clipboard_id, "")
+    except Exception:
+        upload_guard.safe_remove(save_path)
+        raise HTTPException(status_code=500, detail="Failed to store attachment")
 
     return {
         "id": msg_id,
         "text": "",
         "filename": filename,
-        "original_filename": original_filename,
+        "original_filename": stored_original,
         "clipboard_id": clipboard_id,
         "created_at": now,
         "updated_at": now,
@@ -723,7 +830,7 @@ async def create_message_file_direct(
 # ANDROID SHARE TARGET
 # ============================================================
 
-@app.api_route("/share", methods=["GET","POST"])
+@app.api_route("/share", methods=["GET", "POST"])
 async def android_share(
     request: Request,
     title: str = Form(None),
@@ -733,42 +840,72 @@ async def android_share(
 ):
 
     clipboard_id = 1
+    ip = _client_ip(request)
+    _enforce_rate(SHARE_RATE_LIMIT_MIN, ip)
+    _enforce_rate(SHARE_RATE_LIMIT_HOUR, ip)
 
     if file:
 
-        os.makedirs("/data/attachments", exist_ok=True)
+        _check_disk_space()
 
-        original_name = os.path.basename(file.filename or "file")
+        original_name = upload_guard.sanitize_original_filename(file.filename)
+        ext = upload_guard.normalize_ext(original_name)
 
-        ext = os.path.splitext(original_name)[1].lower()
-        if not ext:
-            ext = ".bin"
+        if not upload_guard.is_share_ext_allowed(ext):
+            raise HTTPException(status_code=415, detail="File type not allowed")
+
+        reserved = SHARE_DAILY_QUOTA.reserve_up_to(ip, MAX_SHARE_BYTES)
+        if reserved <= 0:
+            raise HTTPException(
+                status_code=429,
+                detail="Daily share quota exceeded",
+                headers={"Retry-After": "3600"},
+            )
+
+        try:
+            tmp_path, size = await upload_guard.save_upload_stream(
+                file, ATTACHMENTS_DIR, reserved
+            )
+        except upload_guard.UploadError as exc:
+            SHARE_DAILY_QUOTA.release(ip, reserved)
+            if exc.status_code == 413 and reserved < MAX_SHARE_BYTES:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Daily share quota exceeded",
+                    headers={"Retry-After": "3600"},
+                )
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail)
+        except Exception:
+            SHARE_DAILY_QUOTA.release(ip, reserved)
+            raise
+
+        if size == 0:
+            upload_guard.safe_remove(tmp_path)
+            SHARE_DAILY_QUOTA.release(ip, reserved)
+            return RedirectResponse("/", status_code=303)
 
         safe_name = f"{uuid.uuid4().hex}{ext}"
 
-        file_location = f"/data/attachments/{safe_name}"
+        try:
+            upload_guard.finalize_upload(tmp_path, ATTACHMENTS_DIR, safe_name, ext)
+        except upload_guard.UploadError as exc:
+            SHARE_DAILY_QUOTA.release(ip, reserved)
+            upload_guard.safe_remove(tmp_path)
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail)
+        except Exception:
+            SHARE_DAILY_QUOTA.release(ip, reserved)
+            upload_guard.safe_remove(tmp_path)
+            raise HTTPException(status_code=500, detail="Failed to store attachment")
 
-        data = await file.read()
+        SHARE_DAILY_QUOTA.release(ip, reserved - size)
 
-        if not data:
-            return RedirectResponse("/", status_code=303)
-
-        with open(file_location, "wb") as f:
-            f.write(data)
-
-        db = get_db()
-
-        now = datetime.utcnow().isoformat()
-
-        db.execute(
-            """
-            INSERT INTO messages (text, filename, clipboard_id, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            ("", safe_name, clipboard_id, now, now)
-        )
-
-        db.commit()
+        final_path = os.path.join(ATTACHMENTS_DIR, safe_name)
+        try:
+            _store_attachment_message(safe_name, original_name, clipboard_id, "")
+        except Exception:
+            SHARE_DAILY_QUOTA.release(ip, size)
+            upload_guard.safe_remove(final_path)
+            raise HTTPException(status_code=500, detail="Failed to store attachment")
 
         return RedirectResponse(
             url=f"/?shared_file={safe_name}",
@@ -789,7 +926,7 @@ async def android_share(
         content = title
 
     return RedirectResponse(
-        url=f"/?share={content}",
+        url=f"/?share={quote(content, safe='')}",
         status_code=303
     )
 
@@ -817,7 +954,7 @@ def get_file(
     if not os.path.exists(file_path):
         raise HTTPException(status_code=404, detail="File not found")
 
-    return FileResponse(file_path)
+    return FileResponse(file_path, headers=_file_response_headers(filename, inline_allowed=True))
 
 @app.get("/api/thumbs/{filename}")
 def get_thumb(
@@ -841,9 +978,9 @@ def get_thumb(
         if not os.path.exists(original):
             raise HTTPException(status_code=404)
 
-        return FileResponse(original)
+        return FileResponse(original, headers=_file_response_headers(filename, inline_allowed=True))
 
-    return FileResponse(thumb_path, media_type="image/jpeg")
+    return FileResponse(thumb_path, media_type="image/jpeg", headers=_image_response_headers())
 
 @app.get("/api/previews/{filename}")
 def get_preview(
@@ -866,4 +1003,4 @@ def get_preview(
     if not os.path.exists(preview_path):
         raise HTTPException(status_code=404)
 
-    return FileResponse(preview_path, media_type="image/jpeg")
+    return FileResponse(preview_path, media_type="image/jpeg", headers=_image_response_headers())

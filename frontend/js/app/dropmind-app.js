@@ -303,8 +303,8 @@ document.getElementById("createClipboardBtn").innerHTML = `
         const select = document.getElementById("clipboardSelect");
         const menu = document.getElementById("clipboardMenu");
 
-        select.innerHTML = "";
-        menu.innerHTML = "";
+        select.replaceChildren();
+        menu.replaceChildren();
 
         CLIPBOARDS.forEach(c => {
 
@@ -317,27 +317,28 @@ document.getElementById("createClipboardBtn").innerHTML = `
           // dropdown UI
           const item = document.createElement("div");
 
-          const count = c.count || "";
+          const count = c.count ? String(c.count) : "";
+          const clipboardName =
+            c.name === null || c.name === undefined ? "" : String(c.name);
 
-          item.dataset.value = c.id;
+          item.dataset.value = c.id == null ? "" : String(c.id);
 
-          item.innerHTML = `
-            <span class="clipboard-name">
-              ${c.id == favoriteId ? "☆ " : ""}
-              ${c.name}
-            </span>
+          const nameSpan = document.createElement("span");
+          nameSpan.className = "clipboard-name";
+          nameSpan.textContent = `${c.id == favoriteId ? "☆ " : ""}${clipboardName}`;
 
-            <span class="clipboard-count">
-              ${count ? `(${count})` : ""}
-            </span>
-          `;
+          const countSpan = document.createElement("span");
+          countSpan.className = "clipboard-count";
+          countSpan.textContent = count ? `(${count})` : "";
+
+          item.replaceChildren(nameSpan, countSpan);
 
           item.onclick = () => {
 
             select.value = c.id;
 
             document.getElementById("clipboardBtn").textContent =
-              c.name + " ▾";
+              (c.name ?? "") + " ▾";
 
             document.querySelectorAll("#clipboardMenu div")
               .forEach(el => el.style.background = "");
@@ -373,7 +374,7 @@ document.getElementById("createClipboardBtn").innerHTML = `
 
         if (selectedClipboard) {
           document.getElementById("clipboardBtn").textContent =
-            selectedClipboard.name + " ▾";
+            String(selectedClipboard.name ?? "") + " ▾";
         }
 
         const desktopFavoriteBtn = document.getElementById("favoriteClipboardBtn");
@@ -566,7 +567,7 @@ document.getElementById("createClipboardBtn").innerHTML = `
 
         const current = CLIPBOARDS?.find(c => c.id == id);
 
-        const version = "2.0";
+        const version = "2.0.2";
 
         alert(`DropMind v${version}\n\nClipboard: ${current?.name || "Unknown"}\nID: ${id}`);
       };
@@ -574,42 +575,104 @@ document.getElementById("createClipboardBtn").innerHTML = `
       /* =========================
          LOAD MESSAGES
       ========================= */
-      function highlight(text, search) {
+      function appendHighlightedText(container, text, search) {
 
-        if (!search) return text;
+        const value = text === null || text === undefined ? "" : String(text);
+        const term = search === null || search === undefined ? "" : String(search);
 
-        // escape HTML per evitare che <mark> rompa il rendering
-        const escapedHtml = text
-          .replace(/&/g, "&amp;")
-          .replace(/</g, "&lt;")
-          .replace(/>/g, "&gt;");
+        if (!term) {
+          container.appendChild(document.createTextNode(value));
+          return;
+        }
 
-        const escapedSearch = search.replace(/[-\/\\^$*+?.()|[\]]/g, '\\$&');
+        const escapedTerm = term.replace(/[-\/\\^$*+?.()|[\]{}]/g, "\\$&");
+        const regex = new RegExp(escapedTerm, "gi");
+        let lastIndex = 0;
+        let match;
 
-        const regex = new RegExp("(" + escapedSearch + ")", "gi");
+        while ((match = regex.exec(value)) !== null) {
+          if (match[0].length === 0) {
+            regex.lastIndex += 1;
+            continue;
+          }
 
-        return escapedHtml.replace(regex, "<mark>$1</mark>");
+          if (match.index > lastIndex) {
+            container.appendChild(
+              document.createTextNode(value.slice(lastIndex, match.index))
+            );
+          }
+
+          const mark = document.createElement("mark");
+          mark.textContent = match[0];
+          container.appendChild(mark);
+
+          lastIndex = match.index + match[0].length;
+        }
+
+        if (lastIndex < value.length) {
+          container.appendChild(document.createTextNode(value.slice(lastIndex)));
+        }
       }
 
-      function isMapUrl(url) {
-        return url.includes("maps.apple.com") ||
-          url.includes("maps.app.goo.gl") ||
-          url.includes("google.com/maps");
-      }
+      function parseHttpUrl(value) {
+        if (typeof value !== "string" || !value.trim()) return null;
 
-      function parseAppleMaps(url) {
         try {
-          const u = new URL(url);
-          const name = u.searchParams.get("name");
-          const ll = u.searchParams.get("ll");
-
-          return {
-            name: name ? decodeURIComponent(name) : "Posizione",
-            coords: ll || null
-          };
+          const parsed = new URL(value);
+          if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+            return null;
+          }
+          return parsed;
         } catch {
           return null;
         }
+      }
+
+      function openExternalUrl(value) {
+        const parsed = parseHttpUrl(value);
+        if (!parsed) return false;
+
+        window.open(parsed.href, "_blank", "noopener,noreferrer");
+        return true;
+      }
+
+      function buildApiFileUrl(kind, filename, cacheBust = false) {
+        const allowedKinds = ["thumbs", "previews", "files"];
+        if (!allowedKinds.includes(kind)) return "";
+
+        const encodedName = encodeURIComponent(
+          filename === null || filename === undefined ? "" : String(filename)
+        );
+        const encodedToken = encodeURIComponent(
+          appConfig.apiToken === null || appConfig.apiToken === undefined
+            ? ""
+            : String(appConfig.apiToken)
+        );
+
+        let url = `${API_BASE_URL}/${kind}/${encodedName}?token=${encodedToken}`;
+        if (cacheBust) {
+          url += `&t=${Date.now()}`;
+        }
+        return url;
+      }
+
+      function isMapUrl(value) {
+        const parsed = parseHttpUrl(value);
+        if (!parsed) return false;
+
+        const hostname = parsed.hostname.toLowerCase();
+        if (hostname === "maps.apple.com" || hostname === "maps.app.goo.gl") {
+          return true;
+        }
+
+        if (
+          (hostname === "google.com" || hostname.endsWith(".google.com")) &&
+          parsed.pathname.toLowerCase().includes("/maps")
+        ) {
+          return true;
+        }
+
+        return false;
       }
 
       /* =================================
@@ -688,10 +751,15 @@ document.getElementById("createClipboardBtn").innerHTML = `
 
         // search
         if (filterState.searchValue) {
+          const search = filterState.searchValue;
+          const matches = value =>
+            typeof value === "string" && value.toLowerCase().includes(search);
+
           filtered = filtered.filter(m =>
-            (m.text && m.text.toLowerCase().includes(filterState.searchValue)) ||
-            (m.title && !m.filename && m.title.toLowerCase().includes(filterState.searchValue)) ||
-            (m.filename && m.filename.toLowerCase().includes(filterState.searchValue))
+            matches(m.text) ||
+            (m.title && !m.filename && matches(m.title)) ||
+            matches(m.filename) ||
+            matches(m.original_filename)
           );
         }
 
@@ -721,9 +789,18 @@ document.getElementById("createClipboardBtn").innerHTML = `
 
         if (activeLabels.length > 0) {
           activeFiltersBar.style.display = "flex";
-          activeFiltersBar.innerHTML =
-            "<strong>Active filters:</strong> " +
-            activeLabels.map(f => `<span>${f}</span>`).join("");
+          activeFiltersBar.replaceChildren();
+
+          const label = document.createElement("strong");
+          label.textContent = "Active filters:";
+          activeFiltersBar.appendChild(label);
+          activeFiltersBar.appendChild(document.createTextNode(" "));
+
+          activeLabels.forEach(activeLabel => {
+            const span = document.createElement("span");
+            span.textContent = activeLabel;
+            activeFiltersBar.appendChild(span);
+          });
         } else {
           activeFiltersBar.style.display = "none";
         }
@@ -739,7 +816,7 @@ document.getElementById("createClipboardBtn").innerHTML = `
 
         const div = document.createElement("div");
         div.className = "message";
-        div.setAttribute("data-id", m.id);
+        div.dataset.id = m.id == null ? "" : String(m.id);
         if (m.pinned) div.classList.add("pinned");
 
         if (m.filename && m.filename.match(/\.(jpg|jpeg|png|gif)$/i)) {
@@ -751,79 +828,83 @@ document.getElementById("createClipboardBtn").innerHTML = `
 
         if (m.filename) {
           if (m.filename.match(/\.(jpg|jpeg|png|gif)$/i)) {
-            const displayName = m.original_filename ?? m.filename ?? "";
+            const imageWrapper = document.createElement("div");
+            imageWrapper.className = "image-wrapper";
 
-            content.innerHTML = `
-              <div class="image-wrapper">
-                <img loading="lazy" src="${API_BASE_URL}/thumbs/${m.filename}?token=${appConfig.apiToken}&t=${Date.now()}">
-                ${m.text ? `<div class="file-text">${m.text}</div>` : ""}
-              </div>
-            `;
+            const img = document.createElement("img");
+            img.loading = "lazy";
+            img.src = buildApiFileUrl("thumbs", m.filename, true);
 
-            setTimeout(() => {
-              const img = content.querySelector("img");
-              if (!img) return;
+            img.addEventListener("click", () => {
 
-              img.addEventListener("click", () => {
+              if (selection.isActive) return;
 
-                if (selection.isActive) return;
+              const overlay = document.getElementById("imgOverlay");
+              const overlayImg = document.getElementById("imgOverlayContent");
 
-                const overlay = document.getElementById("imgOverlay");
-                const overlayImg = document.getElementById("imgOverlayContent");
+              // show immediately actual thumbnail
+              overlayImg.src = img.src;
+              overlay.style.display = "flex";
 
-                // show immediatelly actual thumbnail
-                overlayImg.src = img.src;
-                overlay.style.display = "flex";
+              // preload original
+              const fullImg = new Image();
 
-                // preload original
-                const fullImg = new Image();
+              fullImg.onload = () => {
+                overlayImg.src = fullImg.src;
+              };
 
-                fullImg.onload = () => {
-                  overlayImg.src = fullImg.src;
-                };
+              fullImg.src = buildApiFileUrl("previews", m.filename, true);
+            });
 
-                fullImg.src =
-                  `${API_BASE_URL}/previews/${m.filename}?token=${appConfig.apiToken}&t=${Date.now()}`;
-              });
-            }, 0);
+            imageWrapper.appendChild(img);
+
+            if (m.text) {
+              const fileText = document.createElement("div");
+              fileText.className = "file-text";
+              fileText.textContent = m.text;
+              imageWrapper.appendChild(fileText);
+            }
+
+            content.appendChild(imageWrapper);
           } else {
-            const displayName = m.original_filename || m.filename;
+            const displayName = m.original_filename || m.filename || "";
 
-            const fileNameDisplay = searchValue
-              ? highlight(displayName, searchValue)
-              : displayName;
+            const fileCard = document.createElement("div");
+            fileCard.className = "file-card";
+
+            const fileIcon = document.createElement("span");
+            fileIcon.className = "file-icon";
+            fileIcon.innerHTML = ICONS.file;
+
+            const fileName = document.createElement("span");
+            fileName.className = "file-name";
+            appendHighlightedText(fileName, displayName, searchValue);
 
             const sizeText = formatFileSize(m.file_size);
+            if (sizeText) {
+              const sizeSpan = document.createElement("span");
+              sizeSpan.style.opacity = ".6";
+              sizeSpan.style.fontSize = "12px";
+              sizeSpan.style.marginLeft = "6px";
+              sizeSpan.textContent = `(${sizeText})`;
+              fileName.appendChild(sizeSpan);
+            }
 
-            content.innerHTML = `
-              <div class="file-card">
-                <span class="file-icon">
-                  <svg viewBox="0 0 24 24" width="18" height="18"
-                    stroke="currentColor" fill="none"
-                    stroke-width="2" stroke-linecap="round">
-                    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
-                    <polyline points="14 2 14 8 20 8"/>
-                  </svg>
-                </span>
+            fileCard.appendChild(fileIcon);
+            fileCard.appendChild(fileName);
+            content.appendChild(fileCard);
 
-                <span class="file-name">
-                  ${fileNameDisplay}
-                  ${sizeText
-                ? `<span style="opacity:.6; font-size:12px; margin-left:6px;">(${sizeText})</span>`
-                : ""
-              }
-                </span>
-              </div>
-
-              ${m.text ? `<div class="file-text">${m.text}</div>` : ""}
-            `;
+            if (m.text) {
+              const fileText = document.createElement("div");
+              fileText.className = "file-text";
+              fileText.textContent = m.text;
+              content.appendChild(fileText);
+            }
           }
 
         } else {
 
           const text = m.text || "";
-          const urlRegex = /^https?:\/\/[^\s]+$/i;
-
           const parts = text.split(/\n?---\n?/);
           let urlPart = parts[0].trim();
 
@@ -858,6 +939,7 @@ document.getElementById("createClipboardBtn").innerHTML = `
           else {
             urlPart = null;
           }
+
           const descriptionPart = parts[1] ? parts[1].trim() : "";
 
           if (urlPart && isMapUrl(urlPart)) {
@@ -865,70 +947,97 @@ document.getElementById("createClipboardBtn").innerHTML = `
 
             let locationName = "Posizione salvata";
             let coords = "";
+            const mapUrl = parseHttpUrl(urlPart);
 
-            if (urlPart.includes("maps.apple.com")) {
-              try {
-                const u = new URL(urlPart);
-                locationName = u.searchParams.get("name")
-                  ? decodeURIComponent(u.searchParams.get("name"))
-                  : locationName;
-
-                coords = u.searchParams.get("ll") ||
-                  u.searchParams.get("coordinate") ||
-                  "";
-              } catch { }
+            if (mapUrl && mapUrl.hostname.toLowerCase() === "maps.apple.com") {
+              const rawName = mapUrl.searchParams.get("name");
+              locationName = rawName ? rawName : locationName;
+              coords = mapUrl.searchParams.get("ll") ||
+                mapUrl.searchParams.get("coordinate") ||
+                "";
             }
 
-            content.innerHTML = `
-              <div class="link-card">
-                <div class="link-icon">${ICONS.map}</div>
-                <div class="link-info">
-                  <div class="link-domain">${locationName}</div>
-                  ${coords ? `<div class="link-url">${coords}</div>` : ""}
-                  ${descriptionPart ? `<div class="file-text">${descriptionPart}</div>` : ""}
-                </div>
-              </div>
-            `;
+            const linkCard = document.createElement("div");
+            linkCard.className = "link-card";
 
-          } else if (urlPart && urlRegex.test(urlPart)) {
+            const linkIcon = document.createElement("div");
+            linkIcon.className = "link-icon";
+            linkIcon.innerHTML = ICONS.map;
+
+            const linkInfo = document.createElement("div");
+            linkInfo.className = "link-info";
+
+            const linkDomain = document.createElement("div");
+            linkDomain.className = "link-domain";
+            linkDomain.textContent = locationName;
+            linkInfo.appendChild(linkDomain);
+
+            if (coords) {
+              const coordsElem = document.createElement("div");
+              coordsElem.className = "link-url";
+              coordsElem.textContent = coords;
+              linkInfo.appendChild(coordsElem);
+            }
+
+            if (descriptionPart) {
+              const descriptionElem = document.createElement("div");
+              descriptionElem.className = "file-text";
+              descriptionElem.textContent = descriptionPart;
+              linkInfo.appendChild(descriptionElem);
+            }
+
+            linkCard.appendChild(linkIcon);
+            linkCard.appendChild(linkInfo);
+            content.appendChild(linkCard);
+
+          } else if (urlPart && parseHttpUrl(urlPart)) {
 
             div.classList.add("link");
+            const parsedUrl = parseHttpUrl(urlPart);
 
-            content.innerHTML = `
-              <div class="link-card">
-                <div class="link-icon">${ICONS.link}</div>
-                <div class="link-info">
-                  <div class="link-domain">${new URL(urlPart).hostname}</div>
-                  <div class="link-url">${urlPart}</div>
-                  ${descriptionPart ? `<div class="file-text">${descriptionPart}</div>` : ""}
-                </div>
-              </div>
-            `;
+            const linkCard = document.createElement("div");
+            linkCard.className = "link-card";
+
+            const linkIcon = document.createElement("div");
+            linkIcon.className = "link-icon";
+            linkIcon.innerHTML = ICONS.link;
+
+            const linkInfo = document.createElement("div");
+            linkInfo.className = "link-info";
+
+            const linkDomain = document.createElement("div");
+            linkDomain.className = "link-domain";
+            linkDomain.textContent = parsedUrl.hostname;
+            linkInfo.appendChild(linkDomain);
+
+            const linkUrl = document.createElement("div");
+            linkUrl.className = "link-url";
+            linkUrl.textContent = urlPart;
+            linkInfo.appendChild(linkUrl);
+
+            if (descriptionPart) {
+              const descriptionElem = document.createElement("div");
+              descriptionElem.className = "file-text";
+              descriptionElem.textContent = descriptionPart;
+              linkInfo.appendChild(descriptionElem);
+            }
+
+            linkCard.appendChild(linkIcon);
+            linkCard.appendChild(linkInfo);
+            content.appendChild(linkCard);
 
           } else {
 
             if (m.title && !m.filename && !div.classList.contains("link") && !div.classList.contains("location")) {
               const titleElem = document.createElement("div");
               titleElem.classList.add("message-title");
-
-              if (searchValue) {
-                titleElem.innerHTML = highlight(m.title, searchValue);
-              } else {
-                titleElem.textContent = m.title;
-              }
-
+              appendHighlightedText(titleElem, m.title, searchValue);
               content.appendChild(titleElem);
             }
 
             const textElem = document.createElement("div");
             textElem.classList.add("message-text");
-
-            if (searchValue) {
-              textElem.innerHTML = highlight(text, searchValue);
-            } else {
-              textElem.textContent = text;
-            }
-
+            appendHighlightedText(textElem, text, searchValue);
             content.appendChild(textElem);
 
             setTimeout(() => {
@@ -1146,7 +1255,7 @@ document.getElementById("createClipboardBtn").innerHTML = `
                 window.matchMedia("(hover: hover) and (pointer: fine)").matches
               ) {
                 const url = m.text.match(/https?:\/\/[^\s]+/)?.[0];
-                if (url) window.open(url, "_blank");
+                if (url) openExternalUrl(url);
               }
             }, 300); // double click timer
           }
@@ -1166,7 +1275,7 @@ document.getElementById("createClipboardBtn").innerHTML = `
           openBtn.onclick = (e) => {
             e.stopPropagation();
             const url = m.text.match(/https?:\/\/[^\s]+/)?.[0];
-            if (url) window.open(url, "_blank");
+            if (url) openExternalUrl(url);
           };
 
           actions.appendChild(openBtn);
@@ -1228,13 +1337,12 @@ document.getElementById("createClipboardBtn").innerHTML = `
 
             e.stopPropagation();
 
-            const fileUrl =
-              `${API_BASE_URL}/files/${m.filename}?token=${appConfig.apiToken}`;
+            const fileUrl = buildApiFileUrl("files", m.filename);
 
             // PDF -> open
             if (m.filename.match(/\.pdf$/i)) {
 
-              window.open(fileUrl, "_blank");
+              window.open(fileUrl, "_blank", "noopener,noreferrer");
               return;
 
             }
@@ -1243,7 +1351,8 @@ document.getElementById("createClipboardBtn").innerHTML = `
             const a = document.createElement("a");
 
             a.href = fileUrl;
-            a.download = m.original_filename || m.filename;
+            a.download = m.original_filename || m.filename || "file";
+            a.rel = "noopener noreferrer";
 
             document.body.appendChild(a);
 
@@ -1274,7 +1383,7 @@ document.getElementById("createClipboardBtn").innerHTML = `
       function renderMessages(filtered, searchValue) {
 
         const container = document.getElementById("messages");
-        container.innerHTML = "";
+        container.replaceChildren();
 
         filtered.forEach(message => {
           container.appendChild(createMessageCard(message, searchValue));
@@ -1599,7 +1708,9 @@ document.getElementById("createClipboardBtn").innerHTML = `
         const file = e.target.files[0];
 
         if (file) {
-          preview.innerHTML = ICONS.copy + " " + file.name;
+          preview.replaceChildren();
+          preview.innerHTML = ICONS.copy;
+          preview.appendChild(document.createTextNode(" " + file.name));
           preview.style.display = "block";
         } else {
           preview.style.display = "none";
@@ -1858,7 +1969,7 @@ document.getElementById("createClipboardBtn").innerHTML = `
         actions.appendChild(saveBtn);
         actions.appendChild(cancelBtn);
 
-        contentDiv.innerHTML = "";
+        contentDiv.replaceChildren();
         contentDiv.style.display = "block";
 
         if (titleInput) {
@@ -1946,13 +2057,15 @@ document.getElementById("createClipboardBtn").innerHTML = `
 
         const input = document.getElementById("text");
 
-        // text or link shared
+        // text or link shared: prefill only, never auto-send.
+        // URLSearchParams has already decoded the query value once.
         if (shared && input) {
-          input.value = decodeURIComponent(shared);
-          send();
+          input.value = shared;
+          input.dispatchEvent(new Event("input", { bubbles: true }));
+          input.focus();
         }
 
-        // file shared (immage or document)
+        // file shared (image or document)
         if (sharedFile) {
           load();
         }
@@ -2024,7 +2137,10 @@ document.getElementById("createClipboardBtn").innerHTML = `
       });
 
       // if input change after CTRL+V → send
-      document.getElementById("text").addEventListener("input", () => {
+      // Ignore synthetic events (e.g. Share prefill): only real user input can trigger send().
+      document.getElementById("text").addEventListener("input", (event) => {
+
+        if (!event.isTrusted) return;
 
         const textInput = document.getElementById("text");
 
@@ -2436,7 +2552,7 @@ document.getElementById("createClipboardBtn").innerHTML = `
           return;
         }
 
-        moveMenu.innerHTML = "";
+        moveMenu.replaceChildren();
 
         moveMenu.style.top = "";
         moveMenu.style.transform = "";
@@ -2463,7 +2579,7 @@ document.getElementById("createClipboardBtn").innerHTML = `
             select.value = c.id;
 
             document.getElementById("clipboardBtn").textContent =
-              c.name + " ▾";
+              (c.name ?? "") + " ▾";
 
             document.querySelectorAll("#clipboardMenu div")
               .forEach(el => el.style.background = "");

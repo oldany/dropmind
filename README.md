@@ -224,22 +224,27 @@ git clone https://github.com/oldany/dropmind
 cd dropmind
 ```
 
+Create your local frontend configuration from the template **before** starting the stack (the Compose file bind-mounts it read-only; if the file is missing, Docker may create a directory at that path):
+
+``` bash
+cp frontend/config.example.js frontend/config.js
+```
+
+Edit `frontend/config.js` and set a strong `API_TOKEN`:
+
+``` js
+window.DM_CONFIG = {
+  API_TOKEN: "your-secure-token"
+};
+```
+
+Set the **same token** as `DROPMIND_API_TOKEN` in `docker-compose.yml` (replace `your-api-token-here`). Both values must match. `config.js` is excluded from Git and from Docker images; it is mounted read-only into the frontend container by the Compose file. Do not commit it. `API_BASE_URL` is not used by the frontend (the UI calls `/api` on the same origin).
+
 Start the stack:
 
 ``` bash
 docker compose up -d
 ```
-
-Create a `config.js` file inside the `frontend` folder:
-
-``` js
-window.DM_CONFIG = {
-  API_BASE_URL: "http://localhost:8000",
-  API_TOKEN: "your-secure-token"
-};
-```
-
-If running behind HTTPS (reverse proxy), use `https://` for the API URL.
 
 Open your browser:
 
@@ -294,16 +299,18 @@ services:
     image: ghcr.io/oldany/dropmind-frontend:latest
     container_name: dropmind_frontend
     volumes:
-      # REQUIRED with the prebuilt image (frontend auth): without this mount,
-      # config.js is missing and every /api call returns 401. Not needed only
-      # if you bind-mount the whole frontend/ folder from the host.
-      - ./frontend/config.js:/usr/share/nginx/html/config.js
+      # REQUIRED with the prebuilt image: without this mount, config.js is
+      # missing and every /api call returns 401. Not needed only if you
+      # bind-mount the whole frontend/ folder from the host.
+      - ./frontend/config.js:/usr/share/nginx/html/config.js:ro
     ports:
       - "8080:80"
     depends_on:
       - backend
     restart: unless-stopped
 ```
+
+Create `frontend/config.js` from `frontend/config.example.js` as shown in the Quick Start and use the same token in `DROPMIND_API_TOKEN` and `API_TOKEN`.
 
 ------------------------------------------------------------------------
 
@@ -313,12 +320,43 @@ Create a `config.js` file inside the `frontend` folder:
 
 ``` js
 window.DM_CONFIG = {
-  API_BASE_URL: "http://localhost:8000",
   API_TOKEN: "your-secure-token"
 };
 ```
 
-If running behind HTTPS (reverse proxy), use `https://` for the API URL.
+`API_BASE_URL` is not used by the frontend (the UI uses `/api` on the same origin). Keep `config.js` local and never commit it.
+
+------------------------------------------------------------------------
+
+## 🔐 Security, limits and data (2.0.2)
+
+DropMind 2.0.2 includes backend and frontend security hardening. It remains a lightweight, single-user self-hosted inbox: no additional infrastructure is required for local/LAN use.
+
+### Token and access
+
+- `DROPMIND_API_TOKEN` is a single shared API token checked by the backend. The frontend receives the same token through `config.js`, which is served to browsers.
+- **The client-side token is not user authentication.** Anyone who can reach the frontend can read `config.js` and use the API. Use DropMind on a trusted network, or add your own access control (for example TLS/authentication at a reverse proxy) if you expose it to untrusted networks or the Internet. Do not expose the backend port `8000` directly to the Internet.
+- Port `8000` is published by the historical Compose file for compatibility with existing integrations (Shortcuts, bookmarklets, direct API clients). The UI and `/share` can be used through the frontend on port `8080`. If you do not need direct API access from other devices, restrict port `8000` at the host/firewall.
+- `/docs`, `/redoc` and `/openapi.json` are disabled by default. Set `DROPMIND_ENABLE_DOCS=1` only if you need them.
+
+### Uploads, file validation and abuse limits
+
+- Supported `/share` file types: `.jpg`, `.jpeg`, `.png`, `.gif`, `.webp`, `.pdf`, `.txt`. Ordinary UI uploads block active/executable extensions (HTML, SVG, XML, JavaScript, PHP, executables, scripts, etc.).
+- Default limits: `/share` file 25 MiB; UI upload 100 MiB; direct body upload 25 MiB; Nginx body limits 2 MiB (default API), 26 MiB (`/share` and direct upload), 101 MiB (`/api/messages/file`).
+- Files are validated with magic-byte checks for known formats, stored under random UUID names, and served with `X-Content-Type-Options: nosniff` and safe `Content-Disposition` (inline only for safe image/PDF types; everything else is an attachment).
+- Rate limits and quotas are in-memory per client IP: `/share` 10 requests/minute and 60/hour, daily share quota 200 MiB/IP, uploads 30/minute, and at least 200 MB free disk space are required. These limits reset on restart and are configurable through the `DROPMIND_*` environment variables in `backend/main.py` (`DROPMIND_MAX_SHARE_BYTES`, `DROPMIND_MAX_UPLOAD_BYTES`, `DROPMIND_MAX_DIRECT_BYTES`, `DROPMIND_RATE_SHARE_PER_MIN`, `DROPMIND_RATE_SHARE_PER_HOUR`, `DROPMIND_RATE_UPLOAD_PER_MIN`, `DROPMIND_SHARE_DAILY_QUOTA_BYTES`, `DROPMIND_MIN_FREE_DISK_MB`).
+- `DROPMIND_TRUSTED_PROXIES` is empty by default. In that mode the backend ignores `X-Forwarded-For` and uses the direct peer address (behind Nginx, all clients share the frontend container bucket, which is more restrictive). If you run a trusted reverse proxy in front of DropMind, set it to the proxy source IP/CIDR; the frontend Nginx config also sends `X-Forwarded-For: $remote_addr` to the backend. Do not add ranges you do not control.
+- The `/share` endpoint is intentionally anonymous (for Android/PWA share) and writes into the `main` clipboard within the limits above. If you do not use it, restrict access to DropMind at your network/reverse proxy.
+
+### Frontend safety
+
+- User-provided text, clipboard names, filenames, link labels and shared content are rendered as text/DOM nodes rather than raw HTML; external links accept only `http:` and `https:` and open with `noopener,noreferrer`; shared text is pre-filled and never auto-sent.
+
+### Data, backup and restore
+
+- The repository Compose persists data in named volumes: `dropmind_db` (`/data/db`), `dropmind_attachments` (`/data/attachments`), `dropmind_thumbs` (`/data/thumbs`) and `dropmind_previews` (`/data/previews`). The prebuilt example uses bind-mounted `./data/...` directories instead.
+- To back up, stop the stack and copy the data directories or volumes (`docker compose down` is safe; it does not remove named volumes). To restore, put the files back into the same volumes/directories and start the stack with `docker compose up -d`.
+- Upgrading preserves existing `dropmind_db` and `dropmind_attachments` volumes; missing thumbnails/previews are regenerated from attachments at startup when Pillow is available.
 
 ------------------------------------------------------------------------
 

@@ -4,7 +4,7 @@ WORKDIR /app
 
 RUN pip install --no-cache-dir fastapi uvicorn python-multipart pillow
 
-COPY main.py .
+COPY main.py upload_guard.py ./
 
 EXPOSE 8000
 
