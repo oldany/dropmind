@@ -11,47 +11,13 @@
 
 Capture links, notes, screenshots and files from your devices. Keep everything in one place and decide what to do with it later.
 
+🌐 [Explore the official website → https://dropmind.eu](https://dropmind.eu)
+
+✨ *Something new is taking shape: a new way to connect DropMind with your own AI agents. More on this below.*
+
 No folders. No decisions. No friction.
 
 **Drop it. Own it. Move on.**
-
----
-
-## 🌐 Explore DropMind
-
-Discover the project, explore its features and see how DropMind fits into your everyday workflow.
-
----
-
-## 🤖 Introducing DropMind MCP
-
-### Connect AI tools to your personal DropMind workspace.
-
-DropMind MCP is a separate, optional commercial product currently in development.
-
-It is a standalone MCP server that connects compatible AI clients to your own DropMind instance. It communicates with DropMind exclusively through DropMind's HTTP API: it does not access DropMind's SQLite database or filesystem directly.
-
-The goal is simple: make the content you capture in DropMind accessible to your AI tools, while keeping your personal workspace under your control.
-
-**What it brings:**
-
-- 7 MCP tools: 5 for reading content (including attachments) and 2 for creating messages and clipboards.
-- STDIO and Streamable HTTP transports.
-- Credential and permission management.
-- Integrated administration interface.
-- Standalone and Docker deployment.
-
-**Development status:** In development.
-
-**Indicative pricing:** €15+ minimum, €20 suggested. One-time payment, no subscription.
-
-No payment or purchase commitment is required to join the waiting list. There is currently no promised release date.
-
-👉 **[Join the DropMind MCP waiting list](https://tally.so/r/EqLaMA)**
-
-Learn more on the [official DropMind website](https://dropmind.eu/#mcp).
-
-*DropMind remains free and open source under AGPL-3.0. DropMind MCP is a separate commercial product.*
 
 ---
 
@@ -333,6 +299,38 @@ docker compose up -d
 ```
 
 `docker compose down` stops and removes containers and the network but keeps named volumes and host bind directories. Adding `-v` (`docker compose down -v`) also removes the named volumes and their data permanently; host bind directories are not removed by Compose. Upgrading preserves existing `dropmind_db` and `dropmind_attachments` volumes; missing thumbnails and previews are regenerated from attachments at startup when Pillow is available.
+
+---
+
+## 🤖 Introducing DropMind MCP
+
+### Connect AI tools to your personal DropMind workspace.
+
+DropMind MCP is a separate, optional commercial product currently in development.
+
+It is a standalone MCP server that connects compatible AI clients to your own DropMind instance. It communicates with DropMind exclusively through DropMind's HTTP API: it does not access DropMind's SQLite database or filesystem directly.
+
+The goal is simple: make the content you capture in DropMind accessible to your AI tools, while keeping your personal workspace under your control.
+
+**What it brings:**
+
+- 7 MCP tools: 5 for reading content (including attachments) and 2 for creating messages and clipboards.
+- STDIO and Streamable HTTP transports.
+- Credential and permission management.
+- Integrated administration interface.
+- Standalone and Docker deployment.
+
+**Development status:** In development.
+
+**Indicative pricing:** €15+ minimum, €20 suggested. One-time payment, no subscription.
+
+No payment or purchase commitment is required to join the waiting list. There is currently no promised release date.
+
+👉 **[Join the DropMind MCP waiting list](https://tally.so/r/EqLaMA)**
+
+Learn more on the [official DropMind website](https://dropmind.eu/#mcp).
+
+*DropMind remains free and open source under AGPL-3.0. DropMind MCP is a separate commercial product.*
 
 ---
 
